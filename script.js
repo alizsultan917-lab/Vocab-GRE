@@ -11783,10 +11783,44 @@ window.addEventListener("message", (event) => {
         const scrapedImgUrl = typeof payload.imageUrl === "string" ? payload.imageUrl.trim() : "";
         applyStructuredGreAiToPairForm(parsedPair, {
           imageUrl: scrapedImgUrl,
-          strayLink: "",
+          clearPreviousDrafts: true,
         });
+        setPairAiStatus?.("Auto-filled from AI ✓");
         const providerCfg = AI_PROVIDERS.find((p) => p.id === event.data.provider);
         showAppToast?.(`Auto-filled GRE Pair from ${providerCfg ? providerCfg.label : "AI"}`);
+        return;
+      }
+    }
+
+    if (lastAiSearchTarget === "pair" && typeof activeAppSection !== "undefined" && activeAppSection === "pairs") {
+      const defClean = sanitizeScrapedText(extractStrayLink(rawDefinition || rawFullText).text);
+      const usClean = sanitizeScrapedText(extractStrayLink(rawUsPronunciation).text);
+      const ukClean = sanitizeScrapedText(extractStrayLink(rawUkPronunciation).text);
+      const scrapedImgUrl = typeof payload.imageUrl === "string" ? payload.imageUrl.trim() : "";
+      if (defClean || usClean || ukClean || scrapedImgUrl) {
+        if (defClean) {
+          if (pairSharedDefMode && typeof addItemToPairDraftList === "function") {
+            pairDraftLists.sharedDefs = [];
+            addItemToPairDraftList("sharedDefs", defClean);
+            syncSharedDefsToBothSides?.();
+          } else if (typeof addItemToPairDraftList === "function") {
+            pairDraftLists.aDefs = [];
+            addItemToPairDraftList("aDefs", defClean);
+          }
+        }
+        if ((usClean || ukClean) && typeof pairPendingPhonetics !== "undefined") {
+          pairPendingPhonetics.a = {
+            us: usClean ? { text: usClean, audio: pairPendingPhonetics.a?.us?.audio || null, source: "ai" } : pairPendingPhonetics.a?.us || null,
+            uk: ukClean ? { text: ukClean, audio: pairPendingPhonetics.a?.uk?.audio || null, source: "ai" } : pairPendingPhonetics.a?.uk || null,
+          };
+          renderPairFormPhonetics?.("a");
+        }
+        if (scrapedImgUrl && typeof setPairVisual === "function") {
+          setPairVisual(scrapedImgUrl, "");
+        }
+        setPairAiStatus?.("Filled Word A from AI (include COMMON_DEF block for full pair auto-fill)");
+        const providerCfg = AI_PROVIDERS.find((p) => p.id === event.data.provider);
+        showAppToast?.(`Received AI reply for GRE Pair from ${providerCfg ? providerCfg.label : "AI"}`);
         return;
       }
     }
@@ -11956,8 +11990,13 @@ window.addEventListener("message", (event) => {
 // sends back APP_READY_ACK, then stop. Capped at ~20 attempts (~8s) so
 // this doesn't poll forever if the extension isn't installed/enabled.
 let appReadyAckReceived = false;
+let extensionSupportsPairCoach = false;
 let appReadyAttempts = 0;
 const APP_READY_MAX_ATTEMPTS = 20;
+
+function getSafePostMessageOrigin() {
+  return window.location.origin && window.location.origin !== "null" ? window.location.origin : "*";
+}
 
 const appReadyInterval = setInterval(() => {
   if (appReadyAckReceived) {
@@ -11974,15 +12013,21 @@ const appReadyInterval = setInterval(() => {
     return;
   }
   console.log("[VocabBridge] script.js sending APP_READY handshake...");
-  window.postMessage({ type: "APP_READY" }, window.location.origin);
+  window.postMessage({ type: "APP_READY" }, getSafePostMessageOrigin());
 }, 400);
 
 window.addEventListener("message", (event) => {
   if (event.source !== window) return;
-  if (event.origin !== window.location.origin) return;
+  if (window.location.origin !== "null" && event.origin !== window.location.origin) return;
   if (!event.data || event.data.type !== "APP_READY_ACK") return;
   appReadyAckReceived = true;
+  if (event.data.supportsPairCoach === true) {
+    extensionSupportsPairCoach = true;
+  }
   clearInterval(appReadyInterval);
+  if (pairAiStatusEl?.classList.contains("is-warning")) {
+    setPairAiStatus?.("");
+  }
   console.log("[VocabBridge] script.js handshake acknowledged by extension!");
 
   // The very first SYNC_ACCENT_COLOR postMessage (fired from
@@ -16589,13 +16634,16 @@ Input:
 - Word A: "{wordA}"
 - Word B: "{wordB}"`;
 
-function setPairAiStatus(msg) {
+function setPairAiStatus(msg, options = {}) {
   if (!pairAiStatusEl) return;
+  const warning = Boolean(options && options.warning);
   if (!msg) {
     pairAiStatusEl.textContent = "";
+    pairAiStatusEl.classList.remove("is-warning");
     pairAiStatusEl.classList.add("hidden");
   } else {
     pairAiStatusEl.textContent = msg;
+    pairAiStatusEl.classList.toggle("is-warning", warning);
     pairAiStatusEl.classList.remove("hidden");
   }
 }
@@ -16756,10 +16804,14 @@ function parseStructuredGreAiOutput(rawText, existingStructured = null) {
     toneBSection: "",
   };
 
-  const text = typeof rawText === "string" ? rawText : "";
+  const text = typeof rawText === "string"
+    ? rawText
+        .replace(/[*`]+(COMMON_DEF|PAIR_B|TONE_NUANCE|COMMON_SENTENCE|MEMORY_TRICK|GRE_TRAP_TRICK|US_PRON_A|UK_PRON_A|US_PRON_B|UK_PRON_B|IMAGE_PROMPT)[*`]*\s*:/gi, "$1:")
+        .replace(/\*{1,2}/g, "")
+    : "";
   if (text) {
     // Parse Section A metadata if present
-    const pairLineMatch = text.match(/GRE Word Pair\s*:\s*\*{0,2}([^↔\n*]+?)\*{0,2}\s*[↔<>\-–—]+\s*\*{0,2}([^\n(*]+?)\*{0,2}(?:\s*\(([^)\n]+)\))?(?:\n|$)/i);
+    const pairLineMatch = text.match(/GRE Word Pair\s*:\s*([^↔\n]+?)\s*(?:↔|<->|->|—|–)\s*([^\n(]+?)(?:\s*\(([^)\n]+)\))?(?:\n|$)/i);
     if (pairLineMatch) {
       out.wordA = cleanVal(pairLineMatch[1]);
       out.wordB = cleanVal(pairLineMatch[2]);
@@ -16781,11 +16833,13 @@ function parseStructuredGreAiOutput(rawText, existingStructured = null) {
         const doubleBreak = tail.search(/\n\s*\n/);
         if (doubleBreak > 0) tail = tail.slice(0, doubleBreak);
       }
-      tail = tail.replace(/[`\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
 
-      const parts = tail.split("|");
+      const parts = tail
+        .replace(/`/g, "")
+        .split(/\s*\|\s*|\r?\n+(?=(?:COMMON_DEF|PAIR_B|TONE_NUANCE|COMMON_SENTENCE|MEMORY_TRICK|GRE_TRAP_TRICK|US_PRON_A|UK_PRON_A|US_PRON_B|UK_PRON_B|IMAGE_PROMPT)\s*:)/i);
       parts.forEach((part) => {
-        const m = part.trim().match(/^(COMMON_DEF|PAIR_B|TONE_NUANCE|COMMON_SENTENCE|MEMORY_TRICK|GRE_TRAP_TRICK|US_PRON_A|UK_PRON_A|US_PRON_B|UK_PRON_B|IMAGE_PROMPT)\s*:\s*(.*)$/i);
+        const flat = part.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
+        const m = flat.match(/^(COMMON_DEF|PAIR_B|TONE_NUANCE|COMMON_SENTENCE|MEMORY_TRICK|GRE_TRAP_TRICK|US_PRON_A|UK_PRON_A|US_PRON_B|UK_PRON_B|IMAGE_PROMPT)\s*:\s*(.*)$/i);
         if (m) {
           out[m[1].toUpperCase()] = cleanVal(m[2]);
         }
@@ -16827,8 +16881,19 @@ function parseStructuredGreAiOutput(rawText, existingStructured = null) {
   return hasAny ? out : null;
 }
 
-function applyStructuredGreAiToPairForm(parsed, { imageUrl = "" } = {}) {
+function applyStructuredGreAiToPairForm(parsed, { imageUrl = "", clearPreviousDrafts = false } = {}) {
   if (!parsed) return;
+
+  if (clearPreviousDrafts && !editingPairId) {
+    pairDraftLists.aDefs = [];
+    pairDraftLists.aSents = [];
+    pairDraftLists.bDefs = [];
+    pairDraftLists.bSents = [];
+    pairDraftLists.pairSents = [];
+    pairDraftLists.sharedDefs = [];
+    setPairVisual("", "");
+    renderAllPairDraftLists();
+  }
 
   const currentA = pairWordAInput?.value.trim() || "";
   const resolvedA = currentA || parsed.wordA || "";
@@ -17794,7 +17859,7 @@ function initGrePairsSection() {
   pairLinkBBtn?.addEventListener("click", () => linkRegisterWordToInput("b"));
   pairTypeSelect?.addEventListener("change", updatePairTypePreview);
 
-  pairSearchAiBtn?.addEventListener("click", () => {
+  pairSearchAiBtn?.addEventListener("click", async () => {
     const wordA = pairWordAInput?.value.trim() || "";
     const wordB = pairWordBInput?.value.trim() || "";
     if (!wordA) {
@@ -17803,42 +17868,81 @@ function initGrePairsSection() {
       return;
     }
     setPairFormError("");
+    const safeOrigin = getSafePostMessageOrigin();
     lastAiSearchTarget = "pair";
     lastAiSearchAt = Date.now();
-    window.postMessage(
-      {
-        type: "SEARCH_AI_PROVIDER",
-        provider: getSelectedAiProvider(),
-        target: "pair",
-        word: wordB ? `${wordA} | ${wordB}` : wordA,
-        wordA,
-        wordB,
-        bookTitle: bookInput?.value.trim() || "GRE Vocabulary",
-        promptTemplate: GRE_PAIR_COACH_SEARCH_PROMPT,
-      },
-      window.location.origin
-    );
-    setPairAiStatus("Sent to AI…");
+    const messagePayload = {
+      type: "SEARCH_AI_PROVIDER",
+      provider: getSelectedAiProvider(),
+      target: "pair",
+      word: wordB ? `${wordA} | ${wordB}` : wordA,
+      wordA,
+      wordB,
+      bookTitle: bookInput?.value.trim() || "GRE Vocabulary",
+      promptTemplate: GRE_PAIR_COACH_SEARCH_PROMPT,
+    };
+
+    if (!appReadyAckReceived) {
+      window.postMessage({ type: "APP_READY" }, safeOrigin);
+    }
+    window.postMessage(messagePayload, safeOrigin);
+
+    if (!appReadyAckReceived) {
+      setPairAiStatus("Checking AI Bridge extension…");
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      if (appReadyAckReceived) {
+        window.postMessage(messagePayload, safeOrigin);
+      }
+    }
+
+    if (!appReadyAckReceived) {
+      const warnMsg = "AI Bridge extension not connected on this tab — update/reload chrome-extension v1.9.2 in chrome://extensions and refresh this page.";
+      setPairAiStatus(warnMsg, { warning: true });
+      showAppToast?.("Extension not connected on this page — reload chrome-extension in chrome://extensions & refresh");
+    } else if (!extensionSupportsPairCoach) {
+      setPairAiStatus("Sent to AI… (reload chrome-extension v1.9.2 in chrome://extensions for automatic GRE Pair prompt & fill)", { warning: true });
+    } else {
+      setPairAiStatus("Sent to AI…");
+    }
   });
 
-  pairRestartAiBtn?.addEventListener("click", () => {
+  pairRestartAiBtn?.addEventListener("click", async () => {
     const wordA = pairWordAInput?.value.trim() || "";
     const wordB = pairWordBInput?.value.trim() || "";
+    const safeOrigin = getSafePostMessageOrigin();
     lastAiSearchTarget = "pair";
     lastAiSearchAt = Date.now();
-    window.postMessage(
-      {
-        type: "RESTART_AI_PROVIDER_TAB",
-        provider: getSelectedAiProvider(),
-        target: "pair",
-        word: wordA ? (wordB ? `${wordA} | ${wordB}` : wordA) : "",
-        wordA,
-        wordB,
-        bookTitle: bookInput?.value.trim() || "GRE Vocabulary",
-        promptTemplate: GRE_PAIR_COACH_SEARCH_PROMPT,
-      },
-      window.location.origin
-    );
+    const restartPayload = {
+      type: "RESTART_AI_PROVIDER_TAB",
+      provider: getSelectedAiProvider(),
+      target: "pair",
+      word: wordA ? (wordB ? `${wordA} | ${wordB}` : wordA) : "",
+      wordA,
+      wordB,
+      bookTitle: bookInput?.value.trim() || "GRE Vocabulary",
+      promptTemplate: GRE_PAIR_COACH_SEARCH_PROMPT,
+    };
+
+    if (!appReadyAckReceived) {
+      window.postMessage({ type: "APP_READY" }, safeOrigin);
+    }
+    window.postMessage(restartPayload, safeOrigin);
+
+    if (!appReadyAckReceived) {
+      setPairAiStatus("Checking AI Bridge extension…");
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      if (appReadyAckReceived) {
+        window.postMessage(restartPayload, safeOrigin);
+      }
+    }
+
+    if (!appReadyAckReceived) {
+      const warnMsg = "AI Bridge extension not connected on this tab — update/reload chrome-extension v1.9.2 in chrome://extensions and refresh this page.";
+      setPairAiStatus(warnMsg, { warning: true });
+      showAppToast?.("Extension not connected on this page — reload chrome-extension in chrome://extensions & refresh");
+    } else {
+      setPairAiStatus("Restarting AI tab…");
+    }
   });
 
   pairAiPasteToggleBtn?.addEventListener("click", () => {
