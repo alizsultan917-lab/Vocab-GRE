@@ -13250,7 +13250,7 @@ Follow these strict rules in BOTH modes:
 3. Tone & Nuances: Specify Polarity (positive, negative, neutral, or context-dependent), Register/Formality, Intensity, and Secondary Nuances for both Word A and Word B.
 4. Difficult GRE Pair + Memory Trick: Give a sharp memory trick (root/etymology + vivid mental hook) for both Word A and Word B.
 5. GRE Trap-Avoiding Trick: Explain how the GRE tests and traps students with this pair (lookalike/soundalike distractors, feeling-vs.-action traps, polarity/intensity shifts, sentence-logic traps) and give a concrete test-day avoidance rule.
-6. Structured Fill-In Block: End with a single plain-text line using \`|\` ONLY as a field separator (never use \`|\` inside any field value; use commas or semicolons instead). Include a modern painting-style visual prompt in \`IMAGE_PROMPT\` so vocabulary registers/tools can auto-fill text and imagery seamlessly.
+6. Structured Fill-In Block: End with a single plain-text line using \`|\` ONLY as a field separator (never use \`|\` inside any field value; use commas instead). Write that structured line as ONE physical line of plain text (no line breaks inside it, no table, no code fence). Inside TONE_NUANCE, separate the Word A part from the Word B part with the exact token \`;;\` and use commas (never semicolons) inside each part. Include a modern painting-style visual prompt in \`IMAGE_PROMPT\` so vocabulary registers/tools can auto-fill text and imagery seamlessly.
 
 Output Format:
 
@@ -13275,7 +13275,7 @@ Output Format:
 - GRE Trap-Avoiding Trick (Golden Rule): [1-2 punchy sentences on how not to fall for GRE distractors with this pair]
 
 #### D. Structured Fill-In Output
-COMMON_DEF: [Common definition of Word A and Word B] | PAIR_B: [Word B] | TONE_NUANCE: [Word A tone/nuance; Word B tone/nuance] | COMMON_SENTENCE: [Common sentence] | MEMORY_TRICK: [Memory trick for A and B] | GRE_TRAP_TRICK: [GRE trap-avoidance rule] | US_PRON_A: [US phonetic respelling for A, CAPS stress, no IPA] | UK_PRON_A: [UK phonetic respelling for A, CAPS stress, no IPA] | US_PRON_B: [US phonetic respelling for B, CAPS stress, no IPA] | UK_PRON_B: [UK phonetic respelling for B, CAPS stress, no IPA] | IMAGE_PROMPT: [Modern painting-style visual scene cue for the word pair]
+COMMON_DEF: [Common definition of Word A and Word B] | PAIR_B: [Word B] | TONE_NUANCE: [Word A tone/nuance] ;; [Word B tone/nuance] | COMMON_SENTENCE: [Common sentence] | MEMORY_TRICK: [Memory trick for A and B] | GRE_TRAP_TRICK: [GRE trap-avoidance rule] | US_PRON_A: [US phonetic respelling for A, CAPS stress, no IPA] | UK_PRON_A: [UK phonetic respelling for A, CAPS stress, no IPA] | US_PRON_B: [US phonetic respelling for B, CAPS stress, no IPA] | UK_PRON_B: [UK phonetic respelling for B, CAPS stress, no IPA] | IMAGE_PROMPT: [Modern painting-style visual scene cue for the word pair]
 
 Input:
 - Word A: "{wordA}"
@@ -16591,6 +16591,85 @@ const pairFetchImageBtn = document.getElementById("pair-fetch-image-btn");
 let pairPendingImageUrl = "";
 let pairPendingImagePrompt = "";
 
+// Remembers what the last GRE Pair AI request was (Mode 1 = Word A only,
+// Mode 2 = Word A + Word B) so the auto-fill that arrives later can honour
+// the Word B the user typed even if the field changed in the meantime.
+let lastPairSearchContext = null;
+let pairAiRequestCounter = 0;
+
+// Resolves {wordA}/{wordB} app-side so the AI tab receives final text even if
+// the extension's own substitution is missing or outdated.
+function resolveGrePairPrompt(wordA, wordB) {
+  const a = (wordA || "").trim();
+  const b = (wordB || "").trim();
+  const bText = b || "(not provided - MODE 1: discover the single best, most difficult GRE pair word for Word A)";
+  return GRE_PAIR_COACH_SEARCH_PROMPT
+    .replace(/\{wordA\}/g, () => a)
+    .replace(/\{wordB\}/g, () => bText);
+}
+
+function buildPairAiMessage(type) {
+  const wordA = pairWordAInput?.value.trim() || "";
+  const wordB = pairWordBInput?.value.trim() || "";
+  const mode = wordB ? 2 : 1;
+  return {
+    type,
+    provider: getSelectedAiProvider(),
+    target: "pair",
+    requestId: `pair-${Date.now()}-${++pairAiRequestCounter}`,
+    mode,
+    word: wordA ? (wordB ? `${wordA} | ${wordB}` : wordA) : "",
+    wordA,
+    wordB,
+    bookTitle: bookInput?.value.trim() || "GRE Vocabulary",
+    promptTemplate: GRE_PAIR_COACH_SEARCH_PROMPT,
+    prompt: wordA ? resolveGrePairPrompt(wordA, wordB) : "",
+  };
+}
+
+// Handshake first (wait for the ack), then post EXACTLY ONCE. The old code
+// posted immediately and then posted again if the ack arrived within 350 ms,
+// which could paste/submit the prompt twice in the AI tab.
+async function dispatchPairAiMessage(messagePayload, { restart = false } = {}) {
+  const safeOrigin = getSafePostMessageOrigin();
+  lastAiSearchTarget = "pair";
+  lastAiSearchAt = Date.now();
+  lastPairSearchContext = {
+    mode: messagePayload.mode,
+    wordA: messagePayload.wordA,
+    wordB: messagePayload.wordB,
+    at: Date.now(),
+  };
+
+  if (!appReadyAckReceived) {
+    setPairAiStatus("Checking AI Bridge extension…");
+    window.postMessage({ type: "APP_READY" }, safeOrigin);
+    const deadline = Date.now() + 1500;
+    while (!appReadyAckReceived && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  try {
+    window.postMessage(messagePayload, safeOrigin);
+  } catch (err) {
+    console.error("[VocabBridge] GRE Pair postMessage failed:", err);
+    setPairAiStatus("Could not message the AI Bridge: " + (err && err.message ? err.message : err), { warning: true });
+    return;
+  }
+  console.log("[VocabBridge] GRE Pair request posted:", { type: messagePayload.type, provider: messagePayload.provider, mode: messagePayload.mode, requestId: messagePayload.requestId });
+
+  if (!appReadyAckReceived) {
+    const warnMsg = "AI Bridge extension not connected on this tab — reload the extension in chrome://extensions and refresh this page.";
+    setPairAiStatus(warnMsg, { warning: true });
+    showAppToast?.("Extension not connected on this page — reload the extension in chrome://extensions & refresh");
+  } else if (!extensionSupportsPairCoach) {
+    setPairAiStatus("Sent to AI… (the installed extension does not report GRE Pair support — update/reload it in chrome://extensions)", { warning: true });
+  } else {
+    setPairAiStatus(restart ? "Restarting AI tab…" : `Sent to AI… (Mode ${messagePayload.mode})`);
+  }
+}
+
 const GRE_PAIR_COACH_SEARCH_PROMPT = `You are a GRE Verbal & Vocabulary Precision Coach for high-scoring test-takers (target 320+ GRE, mastering Text Completion, Sentence Equivalence, and subtle nuance traps).
 
 Determine the input mode from the user's message:
@@ -16603,7 +16682,7 @@ Follow these strict rules in BOTH modes:
 3. Tone & Nuances: Specify Polarity (positive, negative, neutral, or context-dependent), Register/Formality, Intensity, and Secondary Nuances for both Word A and Word B.
 4. Difficult GRE Pair + Memory Trick: Give a sharp memory trick (root/etymology + vivid mental hook) for both Word A and Word B.
 5. GRE Trap-Avoiding Trick: Explain how the GRE tests and traps students with this pair (lookalike/soundalike distractors, feeling-vs.-action traps, polarity/intensity shifts, sentence-logic traps) and give a concrete test-day avoidance rule.
-6. Structured Fill-In Block: End with a single plain-text line using \`|\` ONLY as a field separator (never use \`|\` inside any field value; use commas or semicolons instead). Include a modern painting-style visual prompt in \`IMAGE_PROMPT\` so vocabulary registers/tools can auto-fill text and imagery seamlessly.
+6. Structured Fill-In Block: End with a single plain-text line using \`|\` ONLY as a field separator (never use \`|\` inside any field value; use commas instead). Write that structured line as ONE physical line of plain text (no line breaks inside it, no table, no code fence). Inside TONE_NUANCE, separate the Word A part from the Word B part with the exact token \`;;\` and use commas (never semicolons) inside each part. Include a modern painting-style visual prompt in \`IMAGE_PROMPT\` so vocabulary registers/tools can auto-fill text and imagery seamlessly.
 
 Output Format:
 
@@ -16628,7 +16707,7 @@ Output Format:
 - GRE Trap-Avoiding Trick (Golden Rule): [1-2 punchy sentences on how not to fall for GRE distractors with this pair]
 
 #### D. Structured Fill-In Output
-COMMON_DEF: [Common definition of Word A and Word B] | PAIR_B: [Word B] | TONE_NUANCE: [Word A tone/nuance; Word B tone/nuance] | COMMON_SENTENCE: [Common sentence] | MEMORY_TRICK: [Memory trick for A and B] | GRE_TRAP_TRICK: [GRE trap-avoidance rule] | US_PRON_A: [US phonetic respelling for A, CAPS stress, no IPA] | UK_PRON_A: [UK phonetic respelling for A, CAPS stress, no IPA] | US_PRON_B: [US phonetic respelling for B, CAPS stress, no IPA] | UK_PRON_B: [UK phonetic respelling for B, CAPS stress, no IPA] | IMAGE_PROMPT: [Modern painting-style visual scene cue for the word pair]
+COMMON_DEF: [Common definition of Word A and Word B] | PAIR_B: [Word B] | TONE_NUANCE: [Word A tone/nuance] ;; [Word B tone/nuance] | COMMON_SENTENCE: [Common sentence] | MEMORY_TRICK: [Memory trick for A and B] | GRE_TRAP_TRICK: [GRE trap-avoidance rule] | US_PRON_A: [US phonetic respelling for A, CAPS stress, no IPA] | UK_PRON_A: [UK phonetic respelling for A, CAPS stress, no IPA] | US_PRON_B: [US phonetic respelling for B, CAPS stress, no IPA] | UK_PRON_B: [UK phonetic respelling for B, CAPS stress, no IPA] | IMAGE_PROMPT: [Modern painting-style visual scene cue for the word pair]
 
 Input:
 - Word A: "{wordA}"
@@ -16901,8 +16980,13 @@ function applyStructuredGreAiToPairForm(parsed, { imageUrl = "", clearPreviousDr
     pairWordAInput.value = parsed.wordA;
   }
 
-  const resolvedB = (parsed.PAIR_B || parsed.wordB || "").trim();
-  if (resolvedB && pairWordBInput) {
+  // Mode 2 (user supplied Word B): keep it. Mode 1: fill Word B from the AI.
+  const typedB = pairWordBInput?.value.trim() || "";
+  const ctxB = lastPairSearchContext && lastPairSearchContext.mode === 2 ? (lastPairSearchContext.wordB || "") : "";
+  const keptB = typedB || ctxB;
+  const aiB = (parsed.PAIR_B || parsed.wordB || "").trim();
+  const resolvedB = keptB || aiB;
+  if (resolvedB && pairWordBInput && pairWordBInput.value.trim() !== resolvedB) {
     pairWordBInput.value = resolvedB;
   }
 
@@ -16923,7 +17007,7 @@ function applyStructuredGreAiToPairForm(parsed, { imageUrl = "", clearPreviousDr
   }
 
   if (parsed.TONE_NUANCE) {
-    const toneParts = parsed.TONE_NUANCE.split(/\s*;\s*/).filter(Boolean);
+    const toneParts = parsed.TONE_NUANCE.split(parsed.TONE_NUANCE.includes(";;") ? /\s*;;\s*/ : /\s*;\s*/).filter(Boolean);
     const clauseA = toneParts[0] || parsed.TONE_NUANCE;
     const clauseB = toneParts[1] || toneParts[0] || "";
     const tA = inferTonePropsFromClause(clauseA);
@@ -16943,7 +17027,7 @@ function applyStructuredGreAiToPairForm(parsed, { imageUrl = "", clearPreviousDr
   const nuanceSegments = [];
   if (parsed.MEMORY_TRICK) nuanceSegments.push(`Memory Trick: ${parsed.MEMORY_TRICK}`);
   if (parsed.GRE_TRAP_TRICK) nuanceSegments.push(`GRE Trap Rule: ${parsed.GRE_TRAP_TRICK}`);
-  if (parsed.TONE_NUANCE) nuanceSegments.push(`Tone & Nuance: ${parsed.TONE_NUANCE}`);
+  if (parsed.TONE_NUANCE) nuanceSegments.push(`Tone & Nuance: ${parsed.TONE_NUANCE.replace(/\s*;;\s*/g, " ; ")}`);
   if (pairNuanceInput && nuanceSegments.length) {
     pairNuanceInput.value = nuanceSegments.join(" | ");
   }
@@ -17861,88 +17945,17 @@ function initGrePairsSection() {
 
   pairSearchAiBtn?.addEventListener("click", async () => {
     const wordA = pairWordAInput?.value.trim() || "";
-    const wordB = pairWordBInput?.value.trim() || "";
     if (!wordA) {
       setPairFormError("Enter Word A first (Word B is optional — Mode 1 auto-discovers Word B).");
       pairWordAInput?.focus();
       return;
     }
     setPairFormError("");
-    const safeOrigin = getSafePostMessageOrigin();
-    lastAiSearchTarget = "pair";
-    lastAiSearchAt = Date.now();
-    const messagePayload = {
-      type: "SEARCH_AI_PROVIDER",
-      provider: getSelectedAiProvider(),
-      target: "pair",
-      word: wordB ? `${wordA} | ${wordB}` : wordA,
-      wordA,
-      wordB,
-      bookTitle: bookInput?.value.trim() || "GRE Vocabulary",
-      promptTemplate: GRE_PAIR_COACH_SEARCH_PROMPT,
-    };
-
-    if (!appReadyAckReceived) {
-      window.postMessage({ type: "APP_READY" }, safeOrigin);
-    }
-    window.postMessage(messagePayload, safeOrigin);
-
-    if (!appReadyAckReceived) {
-      setPairAiStatus("Checking AI Bridge extension…");
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      if (appReadyAckReceived) {
-        window.postMessage(messagePayload, safeOrigin);
-      }
-    }
-
-    if (!appReadyAckReceived) {
-      const warnMsg = "AI Bridge extension not connected on this tab — update/reload chrome-extension v1.9.2 in chrome://extensions and refresh this page.";
-      setPairAiStatus(warnMsg, { warning: true });
-      showAppToast?.("Extension not connected on this page — reload chrome-extension in chrome://extensions & refresh");
-    } else if (!extensionSupportsPairCoach) {
-      setPairAiStatus("Sent to AI… (reload chrome-extension v1.9.2 in chrome://extensions for automatic GRE Pair prompt & fill)", { warning: true });
-    } else {
-      setPairAiStatus("Sent to AI…");
-    }
+    await dispatchPairAiMessage(buildPairAiMessage("SEARCH_AI_PROVIDER"));
   });
 
   pairRestartAiBtn?.addEventListener("click", async () => {
-    const wordA = pairWordAInput?.value.trim() || "";
-    const wordB = pairWordBInput?.value.trim() || "";
-    const safeOrigin = getSafePostMessageOrigin();
-    lastAiSearchTarget = "pair";
-    lastAiSearchAt = Date.now();
-    const restartPayload = {
-      type: "RESTART_AI_PROVIDER_TAB",
-      provider: getSelectedAiProvider(),
-      target: "pair",
-      word: wordA ? (wordB ? `${wordA} | ${wordB}` : wordA) : "",
-      wordA,
-      wordB,
-      bookTitle: bookInput?.value.trim() || "GRE Vocabulary",
-      promptTemplate: GRE_PAIR_COACH_SEARCH_PROMPT,
-    };
-
-    if (!appReadyAckReceived) {
-      window.postMessage({ type: "APP_READY" }, safeOrigin);
-    }
-    window.postMessage(restartPayload, safeOrigin);
-
-    if (!appReadyAckReceived) {
-      setPairAiStatus("Checking AI Bridge extension…");
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      if (appReadyAckReceived) {
-        window.postMessage(restartPayload, safeOrigin);
-      }
-    }
-
-    if (!appReadyAckReceived) {
-      const warnMsg = "AI Bridge extension not connected on this tab — update/reload chrome-extension v1.9.2 in chrome://extensions and refresh this page.";
-      setPairAiStatus(warnMsg, { warning: true });
-      showAppToast?.("Extension not connected on this page — reload chrome-extension in chrome://extensions & refresh");
-    } else {
-      setPairAiStatus("Restarting AI tab…");
-    }
+    await dispatchPairAiMessage(buildPairAiMessage("RESTART_AI_PROVIDER_TAB"), { restart: true });
   });
 
   pairAiPasteToggleBtn?.addEventListener("click", () => {
@@ -17976,11 +17989,7 @@ function initGrePairsSection() {
   });
 
   pairCopyGrePromptBtn?.addEventListener("click", async () => {
-    const wordA = pairWordAInput?.value.trim() || "[Word A]";
-    const wordB = pairWordBInput?.value.trim() || "(auto-discover)";
-    const text = GRE_PAIR_COACH_SEARCH_PROMPT
-      .replace(/\{wordA\}/g, wordA)
-      .replace(/\{wordB\}/g, wordB);
+    const text = resolveGrePairPrompt(pairWordAInput?.value.trim() || "[Word A]", pairWordBInput?.value.trim() || "");
     try {
       await navigator.clipboard.writeText(text);
       showAppToast?.("Copied GRE Coach prompt to clipboard");
